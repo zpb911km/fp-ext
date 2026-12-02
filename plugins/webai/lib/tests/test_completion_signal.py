@@ -28,15 +28,8 @@ QUOTA_PAGE_TEXT = "Qwen4-Max 今日已达上限，请升级会员或在上方切
 
 
 # ── 一、系统提示必须被归成 quota（而不是 unknown）────────────────────────
-
-def test_core_classifies_quota_page_text(webai):
-    """页面原文里没有任何旧词表词（无 rate limit / 额度 / 429），必须仍然判 quota。
-
-    判错的代价：调用方不知道该换一家，只会拿到"未知错误"。
-    """
-    kind = webai.core.classify_text(QUOTA_PAGE_TEXT)
-    assert kind.name == "QUOTA", f"今日已达上限 应归 QUOTA，实际 {kind}"
-
+# 注：这条文案是 qwen 的页面方言 —— 归类责任在 provider 方言层（qwen.classify），
+# core 通用词表不再为某家定制（2026-12 清理）。
 
 @pytest.mark.parametrize("provider", ["qwen", "deepseek"])
 def test_provider_classify_quota_page_text(webai, provider):

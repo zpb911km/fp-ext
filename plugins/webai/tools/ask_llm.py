@@ -29,7 +29,6 @@ import asyncio
 import importlib.util
 import os
 import sys
-from pathlib import Path
 from typing import Any
 
 
@@ -70,29 +69,15 @@ def _available_models(name: str) -> list:
     return out
 
 
-def _login_cmd(*args: str) -> str:
-    """给用户的"复制即用"命令 —— 统一入口，不必记四个 *_login.py 的名字。
-
-    路径按**本文件位置**推算（不再假设它住在某个来源目录里）：
-    tools/<this>.py → ../lib/login.py
-    """
-    p = Path(__file__).resolve().parent.parent / "lib" / "login.py"
-    tail = (" " + " ".join(args)) if args else ""
-    return f"python3 {p}{tail}"
-
-
 def _friendly_error(name: str, exc: Any, model: str = "") -> str:
     """把裸露异常归类成可操作的提示（webai.classify + core.retry_hint）。"""
     kind = _webai.classify(name, exc)
     EK = _webai.core.ErrorKind
 
     if kind == EK.AUTH:
-        # 凭据失效 → 不重试，给一条复制即用的刷新命令。
-        # provider 层已在后台非阻塞拉起 login.py 自愈；后台成功也不回填本次结果。
-        return (f"凭据失效：{exc}\n"
-                f"  已在后台自动拉起登录自愈（本次仍失败）；登录完成后下次调用自动恢复。\n"
-                f"  立即手动：{_login_cmd(name)}\n"
-                f"  查全部：{_login_cmd('--check')}")
+        # 凭据失效 → 阻塞自愈已在 provider 层试过且失败 —— 直接说不可用，
+        # 不指引自愈（自愈都试过了，再给命令是噪音）。
+        return f"{name} 不可用（凭据失效，自动恢复失败：{exc}）"
 
     if kind == EK.QUOTA:
         # 额度/频率用完 → 直说，别让调用方白重试
@@ -124,7 +109,9 @@ def ask_llm(keywords: str, provider: str = "", think: bool = False,
     stepfun → qwen，首次按此序，之后每次顺延下一家），跳过凭据未就绪的后端，
     避免压力连续集中同一家。带附件时轮换只在声明了对应能力的后端里进行
     （图片→vision，其它文件→attach，混传→取覆盖更窄的能力当代表；选中后
-    仍按全量所需能力复核，不会静默放行）。
+    仍按全量所需能力复核，不会静默放行）。留空时某家凭据失效会先尝试
+    **阻塞自愈**，失败则顺手预热并轮询下一家，全部失败才汇总各家原因报错；
+    显式指定 provider 时自愈失败直接报不可用（不指引自愈）。
     model 留空则用 provider 默认模型；不合法/不可用时会附上该家可用模型清单。
     返回 {answer, references, queries, raw_content, success, error}
     """
@@ -143,55 +130,88 @@ def ask_llm(keywords: str, provider: str = "", think: bool = False,
     # 序抖动，混传的代表能力会跨进程不确定。
     rot = min(need, key=lambda c: (len(_files.capable(c)), c)) if need else "search"
 
+    def _is_auth(exc: Any, prov: str) -> bool:
+        try:
+            return _webai.classify(prov, exc) == _webai.core.ErrorKind.AUTH
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _try_one(cand: str, auto: bool):
+        """试一家 → ("ok", 结果) / ("auth", None) / ("skip", 原因) / ("err", 文案)。
+
+        * auth   = 服务端拒了本地凭据 —— 显式 provider 时**阻塞自愈已试过**
+                   （_wrap_heal），到这里就是没修好；auto 时预热 + 轮询下家。
+        * skip   = 本地凭据未就绪等**前置**不可用 —— auto 模式跳过换下家，
+                   显式 provider 则是硬错误。
+        """
+        try:
+            p = _webai.get(cand)
+        except Exception as e:  # noqa: BLE001
+            return ("err", f"未知 provider「{cand}」：{e}")
+        caps = getattr(p, "capabilities", set())
+        if "search" not in caps:
+            return ("err", f"provider「{cand}」不支持 search 能力")
+        missing = need - caps
+        if missing:
+            # 明说谁能干这事，而不是让调用方去猜（措辞统一在 _files.cap_error）
+            return ("err", _files.cap_error(cand, missing))
+        ok, why = p.available()
+        if not ok:
+            return ("skip", why) if auto else ("err", why)
+        refs = None
+        if paths:
+            refs, uerr = _files.upload_files(cand, paths)
+            if uerr:
+                return ("err", uerr)
+            refs = refs or None
+        try:
+            r = p.search(keywords, think=think, model=model, files=refs)
+        except Exception as e:  # noqa: BLE001
+            if _is_auth(e, cand):
+                return ("auth", None)
+            return ("err", _friendly_error(cand, e, model))
+        answer = (r.get("text") or "").strip()
+        if not answer:
+            return ("err", "回答为空（可能被限流、内容审核，或该后端未返回搜索结果）")
+        return ("ok", {
+            "answer": answer,
+            "references": r.get("references") or [],
+            "queries": r.get("queries") or [],
+            "raw_content": answer,
+            "success": True,
+            "error": "",
+            "provider": cand,
+        })
+
     name = (provider or "").strip().lower()
     if name in ("", "auto"):
-        name, tried = _webai.next_available(rot)
-        if not name:
-            what = {"search": "联网", "vision": "带图", "attach": "带文件"}[rot]
-            return _err(f"没有可用的{what}后端 —— " + "；".join(tried))
+        # auto：逐家尝试。AUTH → 阻塞自愈（_wrap_heal 内）失败后**顺手预热**这家
+        # （下次轮回来时已就绪）再试下家；非 AUTH 硬失败（如 QUOTA）直接报；
+        # 全挂才把各家原因汇总给调用方 —— 不指引自愈。
+        tried: list = []
+        for cand in _webai.rotation_order(rot):
+            status, payload = _try_one(cand, auto=True)
+            if status == "ok":
+                _webai.note_success(cand)
+                return payload
+            if status == "auth":
+                _webai.prewarm(cand)
+                tried.append(f"{cand}:凭据失效（已触发后台自愈）")
+                continue
+            if status == "skip":
+                tried.append(f"{cand}:{payload}")
+                continue
+            return _err(payload)
+        what = {"search": "联网", "vision": "带图", "attach": "带文件"}[rot]
+        return _err(f"没有可用的{what}后端 —— " + "；".join(tried))
 
-    try:
-        p = _webai.get(name)
-    except Exception as e:  # noqa: BLE001
-        return _err(f"未知 provider「{name}」：{e}")
-
-    caps = getattr(p, "capabilities", set())
-    if "search" not in caps:
-        return _err(f"provider「{name}」不支持 search 能力")
-    missing = need - caps
-    if missing:
-        # 明说谁能干这事，而不是让调用方去猜（措辞统一在 _files.cap_error）
-        return _err(_files.cap_error(name, missing))
-
-    ok, why = p.available()
-    if not ok:
-        return _err(why)
-
-    refs = None
-    if paths:
-        refs, uerr = _files.upload_files(name, paths)
-        if uerr:
-            return _err(uerr)
-        refs = refs or None
-
-    try:
-        r = p.search(keywords, think=think, model=model, files=refs)
-    except Exception as e:  # noqa: BLE001
-        return _err(_friendly_error(name, e, model))
-
-    answer = (r.get("text") or "").strip()
-    if not answer:
-        return _err("回答为空（可能被限流、内容审核，或该后端未返回搜索结果）")
-
-    return {
-        "answer": answer,
-        "references": r.get("references") or [],
-        "queries": r.get("queries") or [],
-        "raw_content": answer,
-        "success": True,
-        "error": "",
-        "provider": name,
-    }
+    status, payload = _try_one(name, auto=False)
+    if status == "ok":
+        return payload
+    if status == "auth":
+        # 显式 provider：阻塞自愈已试过且失败 —— 直接说不可用，不指引自愈。
+        return _err(f"{name} 不可用（凭据失效，自动恢复失败）")
+    return _err(payload)
 
 
 # ── 插件定义 ────────────────────────────────────────────────────

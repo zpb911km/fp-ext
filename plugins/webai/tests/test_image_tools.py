@@ -75,13 +75,13 @@ def install(monkeypatch):
             return state["provider"]
         return FakeProvider(caps={"chat", "search", "vision", "attach"})
 
-    def _next_available(capability="", order=None):
+    def _rotation_order(capability="", order=None):
         seen["capability"].append(capability)
-        return ("fake", [])
+        return ["fake", "qwen"]
 
     monkeypatch.setattr(lib, "get", _get)
     monkeypatch.setattr(lib, "names", lambda: ["fake", "qwen"])
-    monkeypatch.setattr(lib, "next_available", _next_available)
+    monkeypatch.setattr(lib, "rotation_order", _rotation_order)
 
     def _setup(provider):
         state["provider"] = provider

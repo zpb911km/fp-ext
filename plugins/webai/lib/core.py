@@ -577,10 +577,9 @@ AUTH_HINTS = (
     "unauthorized", "401", "403", "forbidden", "invalid token", "token expired",
     "token invalid", "not logged in", "未登录", "登录失效", "登录已过期", "请重新登录",
     "credentials", "cookie expired", "no cookie", "sign expired", "签名",
-    # 实测补充：qwen 过期时回的是 "Token has expired, please log in again."
-    # —— 原表只有 "token expired"（词序不同）匹配不到，导致凭据失效被归成 unknown，
-    #    既给不出"重跑登录脚本"的提示，也让 auto-heal 永远不会触发。
-    "has expired", "expired", "please log in", "log in again", "login again",
+    # 注：「Token has expired」这类词序变体（"has expired"）是 qwen 的服务端
+    # 方言，已下沉到 qwen.classify() —— core 只留通用词，不为某家定制。
+    "expired", "please log in", "log in again", "login again",
     "please login", "session expired", "凭据过期", "凭据已过期", "令牌过期",
     "需要登录", "请登录", "重新登陆",
 )
@@ -589,10 +588,9 @@ QUOTA_HINTS = (
     "rate limit", "ratelimit", "too many requests", "429", "quota", "exceeded",
     "额度", "次数已达", "频率", "请求过于频繁", "insufficient", "balance",
     "credit", "积分不足", "余额",
-    # 实测补充（2026-11-27 qwen）：额度耗尽时页面文案是
-    # `Qwen4-Max 今日已达上限，请升级会员或在上方切换其他模型继续使用。`
-    # —— 一个旧词表里的字都不含，于是被归成 unknown（该换家却提示"未知错误"）。
-    "已达上限", "今日已达", "升级会员", "daily limit", "limit reached",
+    # 注：「今日已达上限/升级会员」是 qwen 页面方言，qwen.classify() 自家已覆盖 ——
+    # core 不为某家定制词表。
+    "daily limit", "limit reached",
 )
 
 UNSUPPORTED_HINTS = (

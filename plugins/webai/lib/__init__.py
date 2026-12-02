@@ -134,14 +134,14 @@ _login_procs: dict = {}
 
 
 def _spawn_login(name: str) -> None:
-    """凭据失败的自愈：**非阻塞**拉起对应的 login.py（后台自愈契约）。
+    """**预热**用：**非阻塞**拉起对应的 login.py（后台自愈）。
 
-    契约（与 `_wrap_heal` 配合）：
-      * 失败**立刻**把原始错误返回给系统 —— 调用方不等登录；
-      * login 在后台独立跑（detached，stdin 断开，日志进 autologin.log）；
-      * 后台登录**成功也不回填**本次结果（不补返回、不重试）——
-        下一次调用凭据就绪了自然恢复。
-    每个 provider 至多一个 login 进程在跑；本函数吞掉一切异常（绝不覆盖原始错误）。
+    用途：auto 轮询遇到 AUTH 换家时，顺手把这家修了 —— 下轮回来时它已就绪
+    （预热效果）。显式 provider 的调用不走这里，走 `_blocking_heal`（要等结果）。
+
+    * login 在后台独立跑（detached，stdin 断开，日志进 autologin.log）；
+    * 后台登录**成功也不回填**本次结果 —— 不补返回、不重试；
+    * 每个 provider 至多一个 login 进程在跑；本函数吞掉一切异常。
     """
     if os.environ.get(_ENV_OFF):
         return
@@ -166,13 +166,50 @@ def _spawn_login(name: str) -> None:
         pass
 
 
+def prewarm(name: str) -> None:
+    """非阻塞预热自愈（对外入口）：auto 轮询换家时顺手触发上家。"""
+    _spawn_login(name)
+
+
+def _blocking_heal(name: str) -> bool:
+    """阻塞式自愈（**真自愈**契约）：等锁 → check → silent_refresh。
+
+    与 `_spawn_login`（非阻塞预热）的分工：
+      * 显式 provider 的调用走这里 —— 调用方**等**凭据修好，修好则无感重试一次，
+        修不好直接抛 AUTH（工具层报"不可用"，不指引自愈）；
+      * auto 轮询换家时走 `_spawn_login` —— 顺手预热下轮回来的那家。
+
+    成功返回 True（调用方重试一次）；False = 没修好（调用方抛 AUTH）。
+    每个调用至多自愈一次（由调用方的 healed 标记保证），防"login 拿到坏
+    凭据"死循环。silent 路径 45s 封顶，等别人收尾最多多等 50s。
+    """
+    if os.environ.get(_ENV_OFF):
+        return False
+    try:
+        from . import login as _login        # 延迟 import：login 反过来依赖 provider
+    except Exception:  # noqa: BLE001
+        return False
+    lock = getattr(_login, "_LOCK", "")
+    if lock:                                  # 已有刷新在跑（交互式最长 700s）→ 等它收尾
+        deadline = time.time() + float(getattr(_login, "SILENT_TIMEOUT", 45)) + 5
+        while os.path.exists(lock) and time.time() < deadline:
+            time.sleep(0.5)
+    try:
+        state, _ = _login.check(name)
+        if state == "ok":
+            return True                       # 别的进程已经修好了 —— 别重复开浏览器
+    except Exception:  # noqa: BLE001
+        pass
+    return _login.silent_refresh(name)
+
+
 def _wrap_heal(name, fn):
     """两条通道，互不串门：
 
-    * **AUTH** → 立即把失败交回系统（不阻塞、不重试），同时**非阻塞**拉起
-      `login.py <name>` 后台自愈 —— 后台成功也**不回填**本次结果。
-      契约来自用户指定："失败时先返回系统；尝试自动愈合：非阻塞地调用对应的
-      login；成功了也不返回。"
+    * **AUTH** → **阻塞式自愈一次**（_blocking_heal：等锁 → check → silent
+      refresh）→ 成功则**无感重试一次**；失败直接抛（工具层报"不可用"，
+      不指引自愈 —— 自愈都试过了，再给命令是噪音）。
+      每个调用至多自愈一次（healed 标记），防"login 拿到坏凭据"死循环。
     * **TRANSIENT** → 退避重试 `_RETRY_BACKOFF` 次（网络断流 / 5xx / 读超时）。
 
     ⚠️ 重试**不是幂等**的：provider 若不能在重发时复用同一份请求体
@@ -183,14 +220,17 @@ def _wrap_heal(name, fn):
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         attempt = 0
+        healed = False
         while True:
             try:
                 return fn(*a, **kw)
             except Exception as e:  # noqa: BLE001
                 kind = _kind_of(name, e)
-                if kind == ErrorKind.AUTH:
-                    _spawn_login(name)
-                    raise                     # 立即返回失败，登录在后台跑
+                if kind == ErrorKind.AUTH and not healed:
+                    healed = True
+                    if _blocking_heal(name):
+                        continue          # 自愈成功 → 无感重试一次
+                    raise                # 自愈失败 → 抛 AUTH，工具层说"不可用"
                 backoff = _retry_backoff()
                 # `no_retry`：provider 已经自己重发过（或用重发也治不了，如 WAF 挑战）。
                 # 不认这个标记就会形成"内层重发 × 外层重发"的乘法，白打一串请求。
@@ -263,7 +303,8 @@ def _wrap_new_session(name, fn):
 class _HealingProvider:
     """provider 模块的透明包装，两件事都挂在**唯一入口** get() 上：
 
-    * **AUTH** → 立即失败返回 + 后台非阻塞 login.py 自愈（成功不回填）
+    * **AUTH** → 阻塞式自愈一次（_blocking_heal）→ 成功无感重试一次；
+      失败抛 AUTH（工具层报"不可用"，不指引自愈）
     * **new_session** → 负载均衡：同一后端新建会话限速（其它方法一概不管）
 
     其余属性**原样转发**，所以它仍然"长得像"那个模块
@@ -469,21 +510,37 @@ def first_available(capability: str = "", order=None):
 _rotate_last: str | None = None
 
 
+def rotation_order(capability: str = "", order=None) -> list:
+    """轮询候选序：从上次成功命中的**后一家**开始（next_available 的候选序）。
+
+    给工具层做「逐家尝试」用：auto 模式遇到 AUTH 要在**工具层**轮询下家
+    （并顺手预热上家），next_available 只挑一家不够 —— 这里给出完整序。
+    """
+    base = [n for n in (order or DEFAULT_ORDER) if n in _MODULES]
+    base += [n for n in _MODULES if n not in base]
+    if _rotate_last in base:
+        i = base.index(_rotate_last)
+        base = base[i + 1:] + base[:i + 1]
+    if capability:
+        base = [n for n in base if has(n, capability)]
+    return base
+
+
+def note_success(name: str) -> None:
+    """记录轮询游标（某家成功命中后调用）。"""
+    global _rotate_last
+    _rotate_last = name
+
+
 def next_available(capability: str = "", order=None) -> tuple[str, list]:
     """轮询版 first_available：从上次成功命中的后一家开始按序挑可用者。
 
     首次调用等价于 first_available；之后每家轮一次。全部不可用时返回
     ("", tried)，不推进游标（下次仍从原位置继续）。
     """
-    global _rotate_last
-    base = [n for n in (order or DEFAULT_ORDER) if n in _MODULES]
-    base += [n for n in _MODULES if n not in base]
-    if _rotate_last in base:
-        i = base.index(_rotate_last)
-        base = base[i + 1:] + base[:i + 1]
-    name, tried = first_available(capability, order=base)
+    name, tried = first_available(capability, order=rotation_order(capability, order))
     if name:
-        _rotate_last = name
+        note_success(name)
     return name, tried
 
 

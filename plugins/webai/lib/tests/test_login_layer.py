@@ -308,9 +308,9 @@ def main():
     for t in ("Token has expired, please log in again.",
               "登录已过期，请重新登录",
               "401 Unauthorized"):
-        chk(login._looks_like_auth(t), f"识别为凭据失效：{t[:28]!r}")
+        chk(login._looks_like_auth("qwen", t), f"识别为凭据失效：{t[:28]!r}")
     for t in ("network unreachable", "Read timed out", "", "HTTP 500: oops"):
-        chk(not login._looks_like_auth(t), f"不误判为凭据失效：{t!r}")
+        chk(not login._looks_like_auth("qwen", t), f"不误判为凭据失效：{t!r}")
 
     print("== 4. silent_refresh 的护栏 ==")
     os.environ["FP_WEBAI_NO_AUTOLOGIN"] = "1"
@@ -354,19 +354,23 @@ def main():
     chk(p.capabilities == {"chat", "search"}, "普通属性原样转发")
     chk(p.HELLO == "hi", "常量也转发")
 
-    spawns = []
-    real_spawn = webai._spawn_login   # 记下真的 —— 最后要还原（stub 会绕过开关）
+    # AUTH → 阻塞自愈一次 → 自愈失败 → 抛 AUTH（工具层报"不可用"）
+    heals, spawns = [], []
+    real_heal = webai._blocking_heal     # 记下真的 —— 最后要还原（stub 会绕过开关）
+    real_spawn = webai._spawn_login
+    webai._blocking_heal = lambda n: heals.append(n) or False
     webai._spawn_login = lambda n: spawns.append(n)
     try:
         p.ask("s", "hi")
-        chk(False, "AUTH 错误 → 应立即抛出")
+        chk(False, "AUTH + 自愈失败 → 应抛出")
     except RuntimeError:
-        chk(True, "AUTH 错误 → 立即抛出（不阻塞等登录）")
-    chk(spawns == ["qwen"], "AUTH 错误触发一次后台登录拉起")
-    chk(fake.calls == 1, "失败立即返回系统，不重试（共调用 1 次）")
+        chk(True, "AUTH + 自愈失败 → 抛 AUTH（报不可用）")
+    chk(heals == ["qwen"], "AUTH 触发一次阻塞自愈")
+    chk(spawns == [], "自愈失败不叠加后台登录")
+    chk(fake.calls == 1, "自愈失败不重试（共调用 1 次）")
 
-    # AUTH 错误 + 第二次会成功 → 也**不回填**（成功了也不返回）
-    spawns.clear()
+    # AUTH → 自愈成功 → 无感重试一次 → 成功返回（agent 不知道发生过）
+    heals.clear()
     fake2 = FakeMod()
 
     def ask_ok_once(self, *a, **k):
@@ -377,37 +381,73 @@ def main():
     fake2.ask = types.MethodType(ask_ok_once, fake2)
     webai._cache["qwen"] = webai._HealingProvider("qwen", fake2)
     p = webai.get("qwen")
-    try:
-        out = p.ask("s", "hi")
-        chk(False, f"AUTH 应抛出（即便重试会成功，得到 {out!r}）")
-    except RuntimeError:
-        chk(True, "即便第二次会成功也不重试（后台成功不回填）")
-    chk(fake2.calls == 1, "未发生重试")
-    chk(spawns == ["qwen"], "恰好拉起一次登录")
+    webai._blocking_heal = lambda n: heals.append(n) or True
+    out = p.ask("s", "hi")
+    chk(out == "second-ok", "自愈成功 → 无感重试并返回结果")
+    chk(fake2.calls == 2, "自愈成功后恰好重试一次")
+    chk(heals == ["qwen"], "恰好自愈一次")
 
-    # 非 AUTH 错误：不该拉登录（用全新替身，只走 search —— 别让 ask 的 AUTH 计数混进来）
-    spawns.clear()
+    # 自愈成功但重试仍 AUTH → 不再自愈（防"login 拿到坏凭据"死循环）
+    heals.clear()
     fake3 = FakeMod()
+
+    def ask_always_auth(self, *a, **k):
+        self.calls += 1
+        raise RuntimeError("Token has expired, please log in again.")
+    fake3.ask = types.MethodType(ask_always_auth, fake3)
     webai._cache["qwen"] = webai._HealingProvider("qwen", fake3)
+    p = webai.get("qwen")
+    try:
+        p.ask("s", "hi")
+        chk(False, "自愈后重试仍 AUTH → 应抛出")
+    except RuntimeError:
+        chk(True, "自愈后重试仍 AUTH → 抛 AUTH（不再自愈）")
+    chk(fake3.calls == 2, "重试一次后停手")
+    chk(heals == ["qwen"], "只自愈一次（防坏凭据死循环）")
+
+    # 非 AUTH 错误：不该自愈（用全新替身，只走 search —— 别让 ask 的 AUTH 计数混进来）
+    heals.clear()
+    fake4 = FakeMod()
+    webai._cache["qwen"] = webai._HealingProvider("qwen", fake4)
     try:
         webai.get("qwen").search("q")
         chk(False, "非 AUTH 错误应原样抛出")
     except ValueError:
         chk(True, "非 AUTH 错误原样抛出")
-    chk(spawns == [], "非 AUTH 错误不触发登录拉起")
-    chk(fake3.calls == 1, "非 AUTH 错误不重试")
+    chk(heals == [], "非 AUTH 错误不触发自愈")
+    chk(fake4.calls == 1, "非 AUTH 错误不重试")
 
-    # 开关能关掉自愈 —— 用**真的** _spawn_login 测（上面的 stub 会绕过开关）
-    webai._spawn_login = real_spawn
+    # 开关能关掉自愈 —— 用**真的** _blocking_heal（上面的 stub 会绕过开关）
+    webai._blocking_heal = real_heal
     os.environ["FP_WEBAI_NO_AUTOLOGIN"] = "1"
+    healed = []
+    try:
+        from .. import login as _login_mod
+        real_silent = _login_mod.silent_refresh
+        _login_mod.silent_refresh = lambda n: healed.append(n) or True
+        try:
+            p.ask("s", "hi")   # fake 仍抛 AUTH
+            chk(False, "开关打开时 AUTH 应抛出")
+        except RuntimeError:
+            chk(True, "开关打开时 AUTH → 直接抛出（不自愈）")
+        chk(healed == [], "开关打开时不触发 silent_refresh")
+    finally:
+        os.environ.pop("FP_WEBAI_NO_AUTOLOGIN", None)
+        try:
+            _login_mod.silent_refresh = real_silent
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 预热入口：非阻塞拉起（auto 轮询换家时顺手触发上家）
+    webai._spawn_login = real_spawn
     spawned = []
     real_popen = webai.subprocess.Popen
     webai.subprocess.Popen = lambda *a, **k: spawned.append(a) or types.SimpleNamespace(poll=lambda: 0)
     try:
-        webai._spawn_login("qwen")
+        webai.prewarm("qwen")
     finally:
         webai.subprocess.Popen = real_popen
-    chk(spawned == [], "FP_WEBAI_NO_AUTOLOGIN=1 时不拉起登录子进程")
+    chk(len(spawned) == 1, "prewarm 非阻塞拉起 login.py 子进程")
     os.environ.pop("FP_WEBAI_NO_AUTOLOGIN", None)
 
     # ── 负载均衡：仅限制同一后端新建会话频率 ──

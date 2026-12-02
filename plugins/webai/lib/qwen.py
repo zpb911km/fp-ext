@@ -510,6 +510,10 @@ def classify(text: str = "", status: int = 0, raw=None, exc=None, **_):
         return "auth"
     if "登录态缺失" in blob or "profile" in low:
         return "auth"
+    # 本家服务端过期文案是 "Token has expired, please log in again."（词序与
+    # core 通用表的 "token expired" 不同）—— 方言归方言，core 不动。
+    if "has expired" in low or "token expired" in low or "not logged in" in low:
+        return "auth"
     if any(k in blob for k in ("上限", "额度", "升级会员", "积分", "配额")) \
             or "quota" in low:
         return "quota"

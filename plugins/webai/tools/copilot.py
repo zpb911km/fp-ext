@@ -32,7 +32,6 @@ import os
 import sys
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 
@@ -97,34 +96,13 @@ def _provider_default_model(p: Any) -> str:
 # 回落 core 的通用中英文词表），建议走 core.retry_hint。
 # 原则：宁可少说，不可说错 —— webai 缺失或归类失败时退化为原始文案。
 
-def _login_cmd(*args: str) -> str:
-    """给用户的"复制即用"命令 —— 统一入口，不必记四个 *_login.py 的名字。
-
-    路径按**本文件位置**推算（不再假设它住在某个来源目录里）：
-    tools/<this>.py → ../lib/login.py
-    """
-    p = Path(__file__).resolve().parent.parent / "lib" / "login.py"
-    tail = (" " + " ".join(args)) if args else ""
-    return f"python3 {p}{tail}"
-
-
-def _login_advice(prov: str) -> str:
-    """AUTH 场景的下一步动作。
-
-    远端已收敛为**统一入口** public/plugins/webai/lib/login.py（四家各有 *_login.py，qwen 现在也有）。
-    provider 层发现 AUTH 时会**非阻塞**在后台拉起 login.py 自愈（立即失败返回，
-    登录成功也不回填本次结果），所以走到这里还报 AUTH = 本次自愈没赶上。
-    """
-    return (f"已在后台自动拉起登录自愈（本次仍失败）；登录完成后下次调用自动恢复。\n"
-            f"  立即手动：{_login_cmd(prov)}\n"
-            f"  查全部：{_login_cmd('--check')}")
-
 
 def _friendly_error(prov: str, kind, detail: str = "") -> str:
     """ErrorKind → 可操作提示。
 
     重点三类（AUTH / QUOTA / CONTENT_POLICY）给固定话术 —— 它们比 core.retry_hint
-    的通用建议更具体（AUTH 带上要重跑的脚本名）；其余直接用 retry_hint 的建议。
+    的通用建议更具体；其余直接用 retry_hint 的建议。
+    AUTH 的固定话术是"不可用"：阻塞自愈已在 provider 层试过，不指引自愈。
     """
     prov = prov or "该后端"
     detail = (detail or "").strip()
@@ -134,7 +112,9 @@ def _friendly_error(prov: str, kind, detail: str = "") -> str:
         advice = ""
     EK = _webai.ErrorKind
     if kind == EK.AUTH:
-        return f"{prov} 凭据失效，{_login_advice(prov)}"
+        # 阻塞自愈已在 provider 层试过且失败 —— 直接说不可用，不指引自愈
+        # （自愈都试过了，再给命令是噪音）。
+        return f"{prov} 不可用（凭据失效，自动恢复失败）"
     if kind == EK.QUOTA:
         return f"{prov} 额度/频率已用完，不重试（换一家 provider 或稍后再试）"
     if kind == EK.CONTENT_POLICY:

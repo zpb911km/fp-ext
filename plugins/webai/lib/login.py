@@ -60,16 +60,28 @@ def _provider_mod(name: str):
         return importlib.import_module(f".{name}", __package__)
 
 
-def _looks_like_auth(text: str) -> bool:
-    """用**公共**错误词表再判一次凭据失效。
+def _looks_like_auth(name: str, text: str) -> bool:
+    """判定 verify() 的 unknown 文案是否其实是凭据失效。
 
-    为什么需要：provider 的局部 ``classify()`` 只认自家方言（刻意不 import core），
-    认不出来就回 ""=unknown；而 deepseek/stepfun 的 verify 是"试一次调用"，
-    失败原因只能从异常文本里读 —— 不在这一层用通用词表补一刀，
-    ``--check`` 就永远报 unknown，也就永远不会去刷新它们。
+    **provider 方言优先**：各家 classify() 带自家词表（qwen 的 "Token has
+    expired"、stepfun 的 oasis-token…），认得出就直接用；认不出再回落 core 的
+    通用词表。以前这里绕过 provider 直接用 core 裸表 —— core 一旦不再为某家
+    定制词表，这条路就瞎了，所以必须走方言。
     """
     if not text:
         return False
+    blob = str(text)
+    try:
+        fn = getattr(_provider_mod(name), "classify", None)
+        if callable(fn):
+            try:
+                k = fn(text=blob)
+                if k and str(k).lower() == "auth":
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        pass
     try:
         core = importlib.import_module("core")          # 脚本模式（sys.path[0]=本目录）
     except Exception:  # noqa: BLE001
@@ -78,7 +90,7 @@ def _looks_like_auth(text: str) -> bool:
         except Exception:  # noqa: BLE001
             return False
     try:
-        return core.classify_text(str(text)) == core.ErrorKind.AUTH
+        return core.classify_text(blob) == core.ErrorKind.AUTH
     except Exception:  # noqa: BLE001
         return False
 
@@ -106,7 +118,7 @@ def check(name: str) -> tuple[str, str]:
         state, msg = vf()
     except Exception as e:  # noqa: BLE001
         return "unknown", f"verify() 异常：{type(e).__name__}: {e}"
-    if state == "unknown" and _looks_like_auth(msg):
+    if state == "unknown" and _looks_like_auth(name, msg):
         return "dead", msg
     return state, msg
 
