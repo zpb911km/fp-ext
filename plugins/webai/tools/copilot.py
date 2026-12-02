@@ -42,6 +42,22 @@ from . import _files
 TOOL_NAME = "copilot"
 _STORE_FILE = os.path.expanduser("~/.local/share/fp/webai/copilot/sessions.json")
 _LOCK = threading.RLock()
+# 按会话锁：copilot_say 是 read-modify-write（读 rec → 长 ask → 整体写回），
+# 只用全局 _LOCK 保护读写两端、中间不持锁 → 同会话并发调用时后完成者会用
+# 启动时读到的旧 rec 整体覆盖前者，早前轮次从本地历史蒸发（附图轮次的
+# files 记录一并丢失）、顺序错乱（2026-11-27 并发实测复现）。
+# 按会话粒度锁：同会话串行，不同会话仍可并行（互不阻塞）。
+_SESS_LOCKS: dict = {}
+_SESS_LOCKS_GUARD = threading.Lock()
+
+
+def _session_lock(name: str) -> threading.Lock:
+    with _SESS_LOCKS_GUARD:
+        lk = _SESS_LOCKS.get(name)
+        if lk is None:
+            lk = threading.Lock()
+            _SESS_LOCKS[name] = lk
+        return lk
 _HISTORY_CAP = 40  # 本地留存的对话条数上限（服务端才是真相）
 
 
@@ -234,7 +250,29 @@ def copilot_say(
     files（可选）：本轮附带的文件（图片或其它）。**只上传一次**，之后靠会话上下文
     续谈（服务端已持有的文件不必反复传）。能力不足的后端（deepseek/mimo 不收附件）
     会明确报错而不静默丢文件。`image_paths` 是旧名（v1.2.0），仍接受。
+
+    并发：同一 session 的并发调用在此**串行化**（历史 read-modify-write 的安全
+    前提）；不同 session 互不阻塞。
     """
+    if files is None:
+        files = image_paths                      # 旧名兼容
+    with _session_lock(session):
+        return _copilot_say_impl(message, session, model, think, web, role,
+                                 provider, files)
+
+
+def _copilot_say_impl(
+    message: str,
+    session: str = "default",
+    model: str = "",
+    think: bool = False,
+    web: bool = False,
+    role: str = "",
+    provider: str = "",
+    files: Any = None,
+    image_paths: Any = None,
+) -> dict:
+    """copilot_say 的实际实现（由其按会话加锁后调用）。"""
     if files is None:
         files = image_paths                      # 旧名兼容
     with _LOCK:

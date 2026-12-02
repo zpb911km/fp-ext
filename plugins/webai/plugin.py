@@ -38,6 +38,11 @@
 > （headless 永久卡在 `response-loading`）。代价是能力声明收紧：
 > `capabilities={chat,search}`、`CAPABILITY_MAP` 为空（t2i/t2v/slides/deep_research
 > 未实现，不许吹）；`qwen.verify()` 退化为 profile 自检。
+> v1.8.1：copilot 同会话并发串行化（`_session_lock` 按会话粒度）——
+> 此前 `copilot_say` 只在读 store 时持全局 `_LOCK`，长 ask 期间不持锁，
+> 同会话并发调用时后完成者用启动时读到的旧 rec 整体覆盖前者：
+> 早前轮次从本地历史蒸发（附图轮次连 files 记录一起丢）、顺序错乱。
+> 并发实测复现（qwen：带图轮+纯文本轮并发 → 带图轮消失），修复后双场景全绿。
 """
 
 from __future__ import annotations
@@ -62,7 +67,7 @@ class WebAIPlugin(Plugin):
     """网页版 AI 多后端：一次注册 ask_llm / copilot。"""
 
     name = "webai"
-    version = "1.8.0"
+    version = "1.8.1"
 
     def __init__(self, config: PluginConfig | None = None):
         super().__init__(config)
