@@ -74,7 +74,7 @@ def _run_tool() -> tuple[bool, str]:
         f"sys.path.insert(0, {PLUGINS!r})\n"
         "from webai.tools import ask_llm as T\n"
         'out = asyncio.run(T.execute({"keywords": "一句话说明什么是光合作用", "provider": "stepfun"}))\n'
-        'print("TOOL_SUCCESS:", not out.startswith("联网搜索失败"))\n'
+        'print("TOOL_SUCCESS:", not out.startswith("ask_llm 调用失败"))\n'
     )
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
     ok = "TOOL_SUCCESS: True" in p.stdout

@@ -172,7 +172,7 @@ def ask_llm(keywords: str, provider: str = "", think: bool = False,
             return ("err", _friendly_error(cand, e, model))
         answer = (r.get("text") or "").strip()
         if not answer:
-            return ("err", "回答为空（可能被限流、内容审核，或该后端未返回搜索结果）")
+            return ("err", "回答为空（可能被限流、内容审核，或该后端未返回正文）")
         return ("ok", {
             "answer": answer,
             "references": r.get("references") or [],
@@ -221,12 +221,15 @@ DEFINITION = {
     "function": {
         "name": "ask_llm",
         "description": (
-            "联网检索并作答（无状态单轮，多后端）。"
-            "总是开启网页搜索，返回答案 + 结构化引用来源，"
-            "适合查资料、要出处的实时性问题、多厂商交叉验证（同一问题换 provider 对比）。"
+            "向另一个厂商的网页版大模型提问（无状态单轮，多后端）——"
+            "它不是搜索引擎，是让那家模型自己联网检索后作答。"
+            "参数即能力：provider 选厂商（换一家=换脑子，同一问题可换着问做交叉验证）、"
+            "think 开深度思考、model 指定型号、"
+            "files 带文件让它看（截图 / 图表 / 照片 / 文档 / 数据文件；"
+            "图片理解实测为真正的图像理解，不只是 OCR，"
+            "非图片文件是否支持取决于后端，不支持会明确报错）。"
+            "返回答案 + 结构化引用来源；适合要出处的实时性问题、多厂商对比、让另一家模型读图/读文档。"
             "不保留上下文：每次调用都是一次全新对话。"
-            "带 files 可附带文件一并理解（截图 / 图表 / 照片 / 文档 / 数据文件）——"
-            "图片理解实测为真正的图像理解，不只是 OCR；非图片文件是否支持取决于后端，不支持会明确报错。"
             "边界：要多轮探讨 / 让它记住上下文 → copilot。"
         ),
         "parameters": {
@@ -234,7 +237,7 @@ DEFINITION = {
             "properties": {
                 "keywords": {
                     "type": "string",
-                    "description": "要检索并回答的问题（本工具总是联网搜索，写成问题陈述比写成指令更有效）",
+                    "description": "要问它的问题（本工具总是联网检索，写成问题陈述比写成指令更有效）",
                 },
                 "files": {
                     "type": "array",
@@ -257,7 +260,7 @@ DEFINITION = {
                 },
                 "model": {
                     "type": "string",
-                    "description": "指定模型（留空=用 provider 默认）。不同厂商可用模型不同，传了不可用的模型会返回该家可用清单。可先用 webai.models() 查询。",
+                    "description": "指定模型（留空=用 provider 默认）。不同厂商可用模型不同，传了不可用的模型会返回该家可用清单。",
                 },
             },
             "required": ["keywords"],
@@ -284,7 +287,7 @@ async def execute(params: dict[str, Any]) -> str:
         None, lambda: ask_llm(keywords, provider, think, model, files=files))
 
     if not result.get("success"):
-        return f"联网搜索失败: {result.get('error', '未知错误')}"
+        return f"ask_llm 调用失败: {result.get('error', '未知错误')}"
 
     answer = result.get("answer", "")
     references = result.get("references", [])
@@ -292,7 +295,7 @@ async def execute(params: dict[str, Any]) -> str:
     used = result.get("provider", provider)
 
     lines = []
-    head = f"🔍 搜索结果 [{used or '自动'}]"
+    head = f"🤖 ask_llm [{used or '自动'}]"
     if queries:
         head += f"（查询: {' | '.join(queries)}）"
     lines.append(head + ":\n")

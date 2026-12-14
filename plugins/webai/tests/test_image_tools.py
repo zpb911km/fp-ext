@@ -248,7 +248,7 @@ def test_ask_llm_execute_passes_files(install, png, tmp_path):
     install(fake)
     out = asyncio.run(
         ask_llm.execute({"keywords": "图里是什么", "files": [png]}))
-    assert "搜索结果" in out
+    assert "ask_llm" in out
     assert fake.calls["search"][0][1]["files"] == [{"ref": "ref-shot.png"}]
 
 
@@ -258,7 +258,7 @@ def test_ask_llm_execute_accepts_legacy_image_paths(install, png):
     install(fake)
     out = asyncio.run(
         ask_llm.execute({"keywords": "图里是什么", "image_paths": [png]}))
-    assert "搜索结果" in out
+    assert "ask_llm" in out
     assert fake.calls["search"][0][1]["files"] == [{"ref": "ref-shot.png"}]
 
 
