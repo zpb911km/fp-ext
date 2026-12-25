@@ -13,7 +13,19 @@
 > `result[:5000]`、会话落盘都假定是 str。返回 str + 钩子改写 = 只动 LLM 侧的请求面，
 > 展示层 / 前端零影响。
 
-版本 0.1.0 · GPL-3.0 · author zpb
+版本 0.1.0 · GPL-3.0 · author zpb · 仓库 github.com/zpb911km/fp-ext（`plugins/computer_use`）
+
+**安装**（别人用）：
+
+```bash
+fp ext fetch https://github.com/zpb911km/fp-ext      # 拉到暂存区，列全部资产
+fp ext review <name> --approve                        # 审查（安全规则，人工/AI 读一遍）
+fp ext install plugins/computer_use                   # 落地到 fetched/
+# 然后 reload（两段式）让 ON_INIT 注册工具
+```
+
+直接 clone 到 `~/.local/share/fp/public/` 也行（public 优先级高于 fetched）。
+装完自检：`fp ext list | grep computer_use` → 新会话里 `computer_use(action="screenshot")` 应返回一张图。
 
 ---
 
@@ -26,12 +38,43 @@
 | `tool.py` | `DEFINITION`（schema + 描述）+ `execute`（17 个 action 的分派）+ 视图坐标换算 |
 | `cu_core.py` | 内核：uinput 绝对指针 / 键盘、spectacle 截图、PIL 缩放裁切、kwin cursorPos |
 
+## 1.5 用法：一个工具，17 个 action
+
+```python
+computer_use(action="screenshot")                                  # → 回一张图 + 尺寸
+computer_use(action="left_click", coordinate=[400, 536])            # 坐标 = 上一张图的像素
+computer_use(action="type", text="hello")                           # ASCII；中文走剪贴板(见坑#8)
+computer_use(action="key", text="ctrl+s")
+computer_use(action="zoom", region=[1000, 820, 1568, 937])          # 放大子图，之后坐标按它算
+```
+
+| action | 参数 | 说明 |
+|---|---|---|
+| `screenshot` | — | 截全屏 |
+| `zoom` | `region=[x0,y0,x1,y1]` | 对上次截图局部放大（之后坐标换成放大图坐标） |
+| `wait` | `duration` | 等待后截图 |
+| `mouse_move` | `coordinate` | 只移不点 |
+| `left_click` / `right_click` / `middle_click` | `coordinate?` | 不带坐标 = 原地点击 |
+| `double_click` / `triple_click` | `coordinate?` | 连点 |
+| `left_click_drag` | `start_coordinate` + `coordinate` | 按住拖 |
+| `left_mouse_down` / `left_mouse_up` | — | 分步按下/松开 |
+| `scroll` | `scroll_direction`, `scroll_amount`, `coordinate?` | up/down/left/right |
+| `type` | `text` | 仅 ASCII（中文请用剪贴板） |
+| `key` | `text` | 组合键，如 `ctrl+s` / `alt+Tab` / `Return` |
+| `hold_key` | `text`, `duration` | 按住不放 |
+| `cursor_position` | — | 回 `(x,y)`（慢 ~0.8s，不截图） |
+
+除 `cursor_position` 外**每个动作都带一张图回来**（`screenshot`/`zoom` 本身就是截；其它动作执行完自动补截一张全屏）。
+回执文本里带 `[cuimg:…]` 标记，钩子把它变成 image part。
+
 ## 2. 依赖与前提（换机器必查）
 
 - **KDE Plasma / Wayland (kwin)** —— 实测环境；`gnome`/`sway` 未测。
 - **可写 `/dev/uinput`** —— 本机 zpb 在 `input` 组 + ACL 已给。没有就 `chmod`/udev 规则。
 - 可执行：`spectacle`（`-b -n -f -o` 全屏截图）、`qdbus6`、`journalctl --user`
 - Python 包：`Pillow`
+- **LLM 端点支持 `image_url` content parts** —— 本机实测 `silicon-flow / deepseek-ai/DeepSeek-V4.1-Flash`
+  （user 与 tool 消息都收 parts）。端点不认 parts 时图会被拒或忽略，整个插件白转。
 - 环境变量（`cu_core.ENV` 里硬编码，换用户要改）：
   `XDG_RUNTIME_DIR=/run/user/1000` `WAYLAND_DISPLAY=wayland-0`
   `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus`
@@ -116,3 +159,16 @@ model 调 computer_use(action)
 
 回归验证：子进程隔离测试（扫描到插件 → 注册 `computer_use` → 17 action → 真跑
 `cursor_position` → 钩子把标记改写成 parts）→ 两段式 reload → 新实例里工具可用。
+
+## 8. 来历
+
+为什么做：FP 的 LLM 端点（DeepSeek-V4.1-Flash @ silicon-flow）本身已支持 `image_url`
+content parts，但 FP 管道里所有 content 都是 `str`，图进不了模型上下文 —— 也就是
+**模型能看，框架没接**。插件补的就是这一段：工具返回 str+标记 + `ON_BEFORE_LLM_CALL`
+钩子把标记换成 parts，不去改核心的类型假设。
+
+同类做法参照：Anthropic computer use（截图放 tool_result 的 image block，坐标=截图像素）、
+UI-TARS（文本动作 `click(start_box='(x,y)')`）、Set-of-Mark（画编号框让模型选编号）。
+
+发布：`~/.local/share/fp/public`（git remote `git@github.com:zpb911km/fp-ext.git`）。
+`fp ext share --push` = 校验（清单/`__fp__`/孤儿/静态扫描）+ commit + push。
