@@ -22,6 +22,10 @@
     "memory/reference/webui_filehub_protocol": {
       "source": "reference/webui_filehub_protocol",
       "updated_at": "2026-11-12T23:08:36"
+    },
+    "plugins/computer_use": {
+      "source": "computer_use",
+      "updated_at": "2026-12-26T00:48:42"
     }
   }
 }
