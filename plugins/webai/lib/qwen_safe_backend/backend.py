@@ -344,6 +344,10 @@ class BrowserBackend:
         """
         t = (notice or "").strip()
         low = t.lower()
+        # 「正在…」是进行中状态（正在搜索网络/正在生成…），不是错误——搜索模式
+        # 下页面会持续显示这类提示，必须跳过否则搜索永远无法完成。
+        if t.startswith("正在") or "正在搜索" in t or "正在生成" in t:
+            return None  # 非错误：进行中状态，调用方应继续等待
         if any(k in t for k in ("上限", "额度", "升级会员", "积分", "次数", "配额")) \
                 or "quota" in low or "limit" in low:
             return RuntimeError(f"qwen 额度/次数已用完（quota）：{t}")
@@ -1535,7 +1539,9 @@ class BrowserBackend:
             notice = (cur_st.get("notice") or "").strip()
             sig = _sig(cur_st)
             if notice and not sig.strip("|"):
-                raise self._notice_error(notice, "ask:poll")   # 额度/繁忙/登录 → 立刻抛
+                err = self._notice_error(notice, "ask:poll")   # 额度/繁忙/登录 → 立刻抛
+                if err is not None:
+                    raise err  # None = 进行中状态（正在搜索/生成），继续等待
             n = self.page.evaluate(
                 "() => document.querySelectorAll('.qwen-chat-message-assistant').length")
             fresh = cur_st.get("present") and (n > prev_n or sig != prev_sig)

@@ -245,6 +245,59 @@ def test_stepfun_renew(webai, login):
         sf._session, sf.refresh_credentials, sf.load_cookies = old_sess, old_ref, old_load
 
 
+def test_stepfun_login_guest_judge(webai, login):
+    """6h. 登录脚本判据：访客 token（activated:false）不得当登录态（回归：秒退 bug）。"""
+    import importlib.util
+
+    print("== 6h. stepfun 登录脚本：访客 cookie 不得误判已登录 ==")
+    spec = importlib.util.spec_from_file_location(
+        "stepfun_login", os.path.join(PKG, "stepfun_login.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _Ctx:
+        def __init__(self, cookies):
+            self._cookies = cookies
+
+        def cookies(self):
+            return [{"name": k, "value": v, "domain": "chat.stepfun.com"}
+                    for k, v in self._cookies.items()]
+
+    def _two_seg(activated: bool) -> str:
+        # 真实 Oasis-Token = accessJWT...refreshJWT（两段 JWT 用 "..." 连接）
+        return _mk_jwt({"activated": activated, "exp": 9999999999}) + \
+            "..." + _mk_jwt({"exp": 9999999999})
+
+    chk(mod.read_auth_cookie(_Ctx({"Oasis-Token": _two_seg(False)})) == {},
+        "访客 token（activated:false）→ 判未登录（等扫码，不秒退）")
+    chk(mod.read_auth_cookie(_Ctx({"Oasis-Token": _two_seg(True)})) != {},
+        "登录 token（activated:true）→ 判已登录")
+    chk(mod.read_auth_cookie(_Ctx({})) == {},
+        "无 Oasis-Token → 判未登录")
+    chk(mod.read_auth_cookie(_Ctx({"Oasis-Token": "garbage"})) == {},
+        "坏格式 token → 判未登录（不抛异常）")
+
+    # provider.available() 同判据：访客态凭据不得报"有凭据"
+    import json
+    import pathlib
+    import tempfile
+
+    sf = webai.raw("stepfun")
+    tmp = pathlib.Path(tempfile.mkdtemp()) / "cookies.json"
+    old_cf = sf.COOKIE_FILE
+    try:
+        sf.COOKIE_FILE = tmp
+        tmp.write_text(json.dumps({"Oasis-Token": _two_seg(False)}))
+        ok, why = sf.available()
+        chk(ok is False and "游客态" in why,
+            "available()：访客态凭据 → 报未登录（引导重新登录）")
+        tmp.write_text(json.dumps({"Oasis-Token": _two_seg(True)}))
+        ok, _why = sf.available()
+        chk(ok is True, "available()：激活态凭据 → 报可用")
+    finally:
+        sf.COOKIE_FILE = old_cf
+
+
 def main():
     if PKG not in sys.path:
         sys.path.insert(0, PKG)          # login.py 是脚本式（import qwen / import core）
@@ -422,7 +475,10 @@ def main():
     os.environ["FP_WEBAI_NO_AUTOLOGIN"] = "1"
     healed = []
     try:
-        from .. import login as _login_mod
+        try:
+            from .. import login as _login_mod      # pytest 包模式
+        except ImportError:
+            import login as _login_mod              # 脚本模式（PKG 已在 sys.path）
         real_silent = _login_mod.silent_refresh
         _login_mod.silent_refresh = lambda n: healed.append(n) or True
         try:
@@ -480,6 +536,7 @@ def main():
         os.environ.pop("FP_WEBAI_NO_BALANCE", None)
 
     test_stepfun_renew(webai, login)
+    test_stepfun_login_guest_judge(webai, login)
 
     print(f"\n{'✅' if not _fail else '❌'} {_ok} passed, {_fail} failed")
     if _failed:

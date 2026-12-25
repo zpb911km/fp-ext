@@ -15,6 +15,7 @@
 （统一入口见同目录 login.py —— 一般不用直接跑本脚本）
 """
 import argparse
+import base64
 import json
 import os
 import pathlib
@@ -37,15 +38,37 @@ SILENT_SECONDS = 12
 BASE = "https://chat.stepfun.com"
 
 
+def _access_activated(tok: str) -> bool:
+    """Oasis-Token access 段 JWT 是否激活态（登录 vs 游客）。
+
+    ⚠️ stepfun 对**未登录访客也下发 Oasis-Token**：格式同样是 JWT，长度/点数
+    都满足"像真的"—— 唯一可靠区分是 access 段 payload 的 ``activated``：
+    游客 False / 登录 True（provider 层 refresh_credentials() 同款判据，
+    踩坑记录见 stepfun.py §9）。
+
+    旧判据只看格式 → 打开浏览器拿到访客 cookie 就报"✅ 已登录"直接退出，
+    **根本不给扫码时间**（用户实测症状）。
+    """
+    try:
+        seg = tok.split("...")[0].split(".")[1]      # access 段的 payload
+        seg += "=" * (-len(seg) % 4)
+        return json.loads(base64.urlsafe_b64decode(seg)).get("activated") is not False
+    except Exception:  # noqa: BLE001  解不出 → 当未登录（绝不误报已登录）
+        return False
+
+
 def read_auth_cookie(ctx) -> dict:
-    """取 chat.stepfun.com 的 cookie；Oasis-Token 是登录态标志（游客没有）"""
+    """取 chat.stepfun.com 的 cookie；Oasis-Token 是登录态标志（游客没有）。
+
+    判据 = 格式 + **activated**：访客也有格式合规的 Oasis-Token（activated:false），
+    只看长度/点数会把访客 cookie 当登录态。
+    """
     jar = {}
     for c in ctx.cookies():
         if "stepfun" in (c.get("domain") or ""):
             jar[c["name"]] = c["value"]
     tok = jar.get("Oasis-Token") or ""
-    # 游客占位/空值判空；真实 token 是 "JWT...JWT" 两段
-    return jar if (len(tok) > 80 and tok.count(".") >= 3) else {}
+    return jar if (len(tok) > 80 and tok.count(".") >= 3 and _access_activated(tok)) else {}
 
 
 def _save(jar: dict) -> None:

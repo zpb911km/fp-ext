@@ -96,6 +96,11 @@ def available():
     if not ck.get("Oasis-Token"):
         return False, ("未找到 StepFun 凭据。请先登录：\n"
                        "    python3 <fp数据目录>/public/plugins/webai/lib/stepfun_login.py")
+    # 访客态 token（未登录 / 被 RefreshToken 误覆盖）不算有效凭据 ——
+    # 与 login 脚本同判据：stepfun 给访客也下发格式合规的 Oasis-Token（activated:false）。
+    if _jwt_payload(str(ck["Oasis-Token"])).get("activated") is False:
+        return False, ("StepFun 凭据是游客态（未登录）。请先登录：\n"
+                       "    python3 <fp数据目录>/public/plugins/webai/lib/stepfun_login.py")
     return True, ""
 
 
